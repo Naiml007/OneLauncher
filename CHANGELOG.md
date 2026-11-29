@@ -1,3 +1,9 @@
+## 2.13.2 (2026-11-29)
+
+### Fixes
+
+- Java 25 builds older than 25.0.5 are replaced with a newer one, since they have G1 bugs that corrupt the heap and crash the game by [Wyvest](https://github.com/Wyvest)
+
 ## 2.13.1 (2026-11-28)
 
 ### Fixes
