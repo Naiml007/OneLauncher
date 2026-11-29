@@ -1,16 +1,18 @@
 use freya::{
     animation::{AnimNum, Ease, OnCreation, use_animation},
     prelude::*,
+    query::MutationStateData,
     router::RouterContext,
 };
 use oneclient_auth::MinecraftAccount;
 
 use crate::{
     Route,
-    components::{Avatar, Button, Icon, IconType, OverlayPopup},
+    components::{Avatar, Button, Icon, IconType, OverlayPopup, TextInput},
     hooks::{
-        SetDefaultAccountKeys, try_accounts, try_default_account, use_account_switcher_open,
-        use_accounts, use_current_account, use_dispatch, use_set_default_account,
+        AddOfflineAccountKeys, SetDefaultAccountKeys, mutation_is_running, try_accounts,
+        try_default_account, use_account_switcher_open, use_accounts, use_add_offline_account,
+        use_current_account, use_dispatch, use_set_default_account,
     },
     i18n::t,
     theme::{colors, rounded, text_size},
@@ -270,20 +272,112 @@ struct Footer;
 impl Component for Footer {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
+        let add_offline = use_add_offline_account();
+        let mut username = use_state(String::new);
+        let mut show_offline = use_state(|| false);
+        use_side_effect(move || {
+            if matches!(
+                &*add_offline.read().state(),
+                freya::query::MutationStateData::Settled { res: Ok(_), .. }
+            ) {
+                show_offline.set(false);
+                username.set(String::new());
+            }
+        });
+
+        let error = match &*add_offline.read().state() {
+            MutationStateData::Settled { res: Err(err), .. }
+            | MutationStateData::Loading {
+                res: Some(Err(err)),
+            } => Some(err.to_string()),
+            _ => None,
+        };
+        let running = mutation_is_running(&add_offline);
+        let submit_username = username;
+        let submit_mutation = add_offline.clone();
+        let on_add_offline = move |_| {
+            let username = submit_username.peek().trim().to_string();
+            if !username.is_empty() {
+                submit_mutation.mutate(AddOfflineAccountKeys { username });
+            }
+        };
+
         let open_accounts = move |_| {
             dispatch.close_account_switcher();
             let _ = RouterContext::get().push(Route::SettingsAccounts {});
         };
 
-        Button::new()
-            .ghost()
-            .small()
-            .on_press(open_accounts)
+        rect()
+            .vertical()
+            .width(Size::fill())
+            .spacing(8.)
+            .maybe(*show_offline.read(), |el| {
+                el.child(
+                    rect()
+                        .vertical()
+                        .width(Size::fill())
+                        .spacing(6.)
+                        .child(TextInput::new(username).placeholder(t(
+                            "oneclient.settings.accounts.offline.username_placeholder",
+                        )))
+                        .maybe_child(error.map(|message| {
+                            label()
+                                .text(message)
+                                .font_size(text_size(11.))
+                                .color(colors::danger())
+                                .into_element()
+                        }))
+                        .child(
+                            rect()
+                                .horizontal()
+                                .spacing(6.)
+                                .child(
+                                    Button::new()
+                                        .primary()
+                                        .small()
+                                        .enabled(!running)
+                                        .on_press(on_add_offline)
+                                        .text(if running {
+                                            t("oneclient.onboarding.account.adding_offline")
+                                        } else {
+                                            t("oneclient.settings.accounts.offline.confirm")
+                                        }),
+                                )
+                                .child(
+                                    Button::new()
+                                        .ghost()
+                                        .small()
+                                        .on_press(move |_| show_offline.set(false))
+                                        .text(t("oneclient.common.cancel")),
+                                ),
+                        ),
+                )
+            })
             .child(
-                Icon::new(IconType::Users01)
-                    .size(16.)
-                    .color(colors::fg_primary()),
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .spacing(6.)
+                    .child(
+                        Button::new()
+                            .ghost()
+                            .small()
+                            .on_press(move |_| show_offline.set(true))
+                            .child(Icon::new(IconType::Plus).size(16.))
+                            .text(t("oneclient.settings.accounts.add_offline")),
+                    )
+                    .child(
+                        Button::new()
+                            .ghost()
+                            .small()
+                            .on_press(open_accounts)
+                            .child(
+                                Icon::new(IconType::Users01)
+                                    .size(16.)
+                                    .color(colors::fg_primary()),
+                            )
+                            .text(t("oneclient.components.account_switcher.manage")),
+                    ),
             )
-            .text(t("oneclient.components.account_switcher.manage"))
     }
 }
