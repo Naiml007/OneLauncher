@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 pub async fn link_modrinth_cached_jar(
     state: &std::sync::Arc<oneclient_core::LauncherState>,
     cluster_id: i64,
@@ -48,4 +50,44 @@ pub async fn link_modrinth_cached_jar(
     artifact_dao::link_cluster_artifact(db, cluster_id, hash, file_name)
         .await
         .unwrap();
+}
+
+pub async fn write_archive<N: Into<String>>(path: &std::path::Path, entries: Vec<(N, Vec<u8>)>) {
+    let file = tokio::fs::File::create(path).await.unwrap();
+    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+    for (name, data) in entries {
+        let builder =
+            async_zip::ZipEntryBuilder::new(name.into().into(), async_zip::Compression::Stored);
+        writer.write_entry_whole(builder, &data).await.unwrap();
+    }
+    writer.close().await.unwrap();
+}
+
+/// Serves `body` with a 200 declaring `content_length` however long `body` is
+/// pass a larger one to imitate a mirror holding the wrong file
+pub async fn serve(body: Vec<u8>, content_length: usize) -> String {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let body = body.clone();
+
+            tokio::spawn(async move {
+                let mut request = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    format!("http://127.0.0.1:{port}/artifact.jar")
 }

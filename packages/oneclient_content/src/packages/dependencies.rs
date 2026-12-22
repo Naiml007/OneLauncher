@@ -175,6 +175,22 @@ pub struct ModInstallTarget {
     pub name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModLookup {
+    Found(ModInstallTarget),
+    NoVersion { ranged: bool },
+}
+
+impl ModLookup {
+    #[must_use]
+    pub fn found(self) -> Option<ModInstallTarget> {
+        match self {
+            Self::Found(target) => Some(target),
+            Self::NoVersion { .. } => None,
+        }
+    }
+}
+
 const MOD_SEARCH_LIMIT: usize = 10;
 
 pub async fn find_mod_for_cluster(
@@ -184,37 +200,36 @@ pub async fn find_mod_for_cluster(
     range: Option<&VersionRange>,
     cluster_id: i64,
     ctx: &ContentCtx,
-) -> ContentResult<Option<ModInstallTarget>> {
+) -> ContentResult<ModLookup> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
-    let project = match provider.get_project(mod_id, ctx).await {
-        Ok(project) if project.content_type == ContentType::Mod => Some((project.id, project.name)),
-        Ok(project) => {
-            tracing::debug!(
-                mod_id,
-                content_type = ?project.content_type,
-                "the mod id names a project that is not a mod, searching instead"
-            );
-            search_mod(provider, mod_id, name, &cluster, ctx).await?
+    let mut range = range;
+    let mut project = lookup_mod(provider, mod_id, name, &cluster, ctx).await?;
+    if project.is_none()
+        && let Some(alias) = published_alias(mod_id)
+    {
+        tracing::debug!(
+            mod_id,
+            alias,
+            "nothing under the manifest id, retrying under the published id"
+        );
+        project = lookup_mod(provider, alias, name, &cluster, ctx).await?;
+        if alias == OSL_PROJECT {
+            range = None;
         }
-        Err(err) => {
-            tracing::debug!(
-                mod_id,
-                "no project under the mod id, searching instead: {err}"
-            );
-            search_mod(provider, mod_id, name, &cluster, ctx).await?
-        }
-    };
+    }
 
     let Some((project_id, name)) = project else {
-        return Ok(None);
+        return Ok(ModLookup::NoVersion { ranged: false });
     };
 
     let Some(version) = pick_mod_version(provider, &project_id, range, &cluster, ctx).await? else {
-        return Ok(None);
+        return Ok(ModLookup::NoVersion {
+            ranged: range.is_some(),
+        });
     };
 
-    Ok(Some(ModInstallTarget {
+    Ok(ModLookup::Found(ModInstallTarget {
         project_id,
         version_id: version.version_id,
         name,
@@ -398,6 +413,48 @@ async fn search_mod(
         .map(|hit| (hit.id, hit.name)))
 }
 
+const OSL_PROJECT: &str = "osl";
+
+/// The id a library is published under, when a manifest's container id for it
+/// differs. OneConfig ships as the container `oneconfigv1` (what fabric.mod.json
+/// and Forge metadata ask for) but lives on Modrinth as `oneconfig`.
+fn published_alias(mod_id: &str) -> Option<&str> {
+    match mod_id {
+        "oneconfigv1" => Some("oneconfig"),
+        id if id.starts_with("osl-") => Some(OSL_PROJECT),
+        _ => None,
+    }
+}
+
+async fn lookup_mod(
+    provider: &dyn PackageProvider,
+    mod_id: &str,
+    name: Option<&str>,
+    cluster: &ClusterRow,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<(String, String)>> {
+    match provider.get_project(mod_id, ctx).await {
+        Ok(project) if project.content_type == ContentType::Mod => {
+            Ok(Some((project.id, project.name)))
+        }
+        Ok(project) => {
+            tracing::debug!(
+                mod_id,
+                content_type = ?project.content_type,
+                "the mod id names a project that is not a mod, searching instead"
+            );
+            search_mod(provider, mod_id, name, cluster, ctx).await
+        }
+        Err(err) => {
+            tracing::debug!(
+                mod_id,
+                "no project under the mod id, searching instead: {err}"
+            );
+            search_mod(provider, mod_id, name, cluster, ctx).await
+        }
+    }
+}
+
 fn squash(text: &str) -> String {
     text.chars()
         .filter(char::is_ascii_alphanumeric)
@@ -545,11 +602,15 @@ async fn installed_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> HashSet<String>
 }
 
 pub async fn artifact_mod_id(hash: &str, ctx: &ContentCtx) -> Option<String> {
+    let jar = artifact_path(hash, ctx).await?;
+    read_jar_mod_id(&jar).await.map(|id| id.id)
+}
+
+pub(crate) async fn artifact_path(hash: &str, ctx: &ContentCtx) -> Option<std::path::PathBuf> {
     let row = artifact_dao::get_artifact_by_hash(&ctx.db, hash)
         .await
         .ok()??;
-    let jar = artifact_absolute_path(&row.path).ok()?;
-    read_jar_mod_id(&jar).await.map(|id| id.id)
+    artifact_absolute_path(&row.path).ok()
 }
 
 /// False for modpacks they bring their own file list
@@ -860,5 +921,14 @@ mod tests {
     fn search_hits_are_compared_without_punctuation_or_case() {
         assert_eq!(squash("entity_texture_features"), "entitytexturefeatures");
         assert_eq!(squash("Entity-Texture Features"), "entitytexturefeatures");
+    }
+
+    #[test]
+    fn osl_modules_are_looked_up_under_the_osl_project() {
+        assert_eq!(published_alias("osl-resource-loader"), Some("osl"));
+        assert_eq!(published_alias("osl-localization"), Some("osl"));
+        assert_eq!(published_alias("oneconfigv1"), Some("oneconfig"));
+        assert_eq!(published_alias("osl"), None);
+        assert_eq!(published_alias("sodium"), None);
     }
 }

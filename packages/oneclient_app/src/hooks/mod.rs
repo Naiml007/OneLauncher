@@ -5,6 +5,7 @@ mod debounce;
 mod hold_countdown;
 mod overlay_claims;
 mod queries;
+mod search_targets;
 mod selection;
 mod shortcut_actions;
 mod sync_actions;
@@ -19,8 +20,11 @@ pub use chat::{
 pub use debounce::use_debounced;
 pub use hold_countdown::use_hold_countdown;
 pub use overlay_claims::{
-    OverlayClaims, use_overlay_claim, use_overlay_claim_when, use_overlay_claims,
-    use_provide_overlay_claims,
+    EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim,
+    use_overlay_claim_when, use_overlay_claims, use_provide_overlay_claims,
+};
+pub use search_targets::{
+    SearchTargets, use_provide_search_targets, use_search_target, use_search_targets,
 };
 pub use selection::{Selection, use_selection};
 pub use view_state::{PersistedView, use_view_state};
@@ -70,7 +74,8 @@ pub use queries::{
     has_migration_data, imported_modpacks_list, invalidate_auth_queries,
     invalidate_cluster_content_queries, invalidate_cluster_queries, invalidate_java_queries,
     invalidate_leftovers_queries, invalidate_logs_queries, invalidate_profile_queries,
-    invalidate_screenshots_queries, invalidate_storage_queries, java_majors, java_runtimes,
+    invalidate_screenshots_queries, invalidate_storage_queries, invalidate_version_queries,
+    java_majors, java_runtimes,
     latest_changelog_version, loaded_image, loader_versions, login_code_already_handled,
     migration_detection, modpack_sources_map, mutation_error, mutation_is_pending,
     mutation_is_running, mutation_ok, onboarding_bundles_items, package_meta_batch,
@@ -78,7 +83,8 @@ pub use queries::{
     query_error, query_is_busy, query_is_loading, refresh_version_art_gallery,
     reset_login_code_dedup, resolve_art_url, search_items, search_pending, search_total,
     settled_or_loading, stale_hashes, terms_document, terms_error, terms_is_loading, try_account,
-    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_screenshots,
+    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_schematics,
+    try_cluster_screenshots, use_cluster_schematics, use_schematic_folder_watch,
     try_default_account, try_game_profile, try_global_analytics, try_leftovers, try_log_content,
     try_storage_report, use_account, use_accounts, use_add_microsoft_account,
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
@@ -105,13 +111,15 @@ pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
 };
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
+pub use queries::ClusterSchematicsQuery;
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };
 pub use queries::{
-    add_world_datapacks, delete_world, delete_world_datapack, invalidate_world_contents,
-    spawn_world_task, try_cluster_worlds, try_world_datapacks, try_world_size, use_cluster_worlds,
-    use_saves_folder_watch, use_world_datapacks, use_world_size,
+    add_world_datapacks, delete_world, delete_world_datapack, invalidate_after_cli,
+    invalidate_world_contents, spawn_world_task, try_cluster_worlds, try_world_datapacks,
+    try_world_size, use_cluster_worlds, use_saves_folder_watch, use_world_datapacks,
+    use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
 pub use queries::{

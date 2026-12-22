@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::sync::oneshot;
 
 use oneclient_events::LaunchStage;
@@ -36,19 +36,71 @@ pub fn is_process_alive(pid: u32, started_at: Option<u64>) -> bool {
     }
 }
 
-/// For games re-adopted after a launcher restart where no `Child` handle
-/// survives to kill through
-pub fn kill_process(pid: u32) -> bool {
+/// Asks the game to close so it can save first
+///
+/// Returns false when the request could not be delivered, in which case the
+/// caller should force kill instead of waiting
+pub fn request_close(pid: u32) -> bool {
     let Some((sys, pid)) = probe(pid) else {
         return false;
     };
     let Some(process) = sys.process(pid) else {
         return false;
     };
-    // Prefer a graceful terminate so the game can save before shutting down
-    process
-        .kill_with(Signal::Term)
-        .unwrap_or_else(|| process.kill())
+    request_close_inner(process)
+}
+
+#[cfg(not(windows))]
+fn request_close_inner(process: &sysinfo::Process) -> bool {
+    use sysinfo::Signal;
+
+    process.kill_with(Signal::Term).unwrap_or(false)
+}
+
+// Windows has no SIGTERM: sysinfo only supports Kill there, which is
+// `taskkill /F`. Posting WM_CLOSE is the same as clicking the window's X
+#[cfg(windows)]
+fn request_close_inner(process: &sysinfo::Process) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+        WM_CLOSE,
+    };
+    use windows_sys::core::BOOL;
+
+    struct Search {
+        pid: u32,
+        posted: bool,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let search = &mut *(lparam as *mut Search);
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == search.pid
+                && IsWindowVisible(hwnd) != 0
+                && GetWindow(hwnd, GW_OWNER).is_null()
+            {
+                search.posted |= PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+            }
+        }
+        1
+    }
+
+    let mut search = Search {
+        pid: process.pid().as_u32(),
+        posted: false,
+    };
+    unsafe { EnumWindows(Some(visit), &raw mut search as LPARAM) };
+    search.posted
+}
+
+pub fn force_kill(pid: u32) -> bool {
+    let Some((sys, pid)) = probe(pid) else {
+        return false;
+    };
+    sys.process(pid).is_some_and(sysinfo::Process::kill)
 }
 
 #[derive(Debug, Clone)]
@@ -119,12 +171,20 @@ impl GameProcessManager {
     }
 
     pub fn register_kill(&self, cluster_id: i64, tx: oneshot::Sender<()>) {
-        self.kills.lock().unwrap().insert(cluster_id, tx);
+        self.kills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, tx);
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
     pub fn kill(&self, cluster_id: i64) -> bool {
-        match self.kills.lock().unwrap().remove(&cluster_id) {
+        match self
+            .kills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id)
+        {
             Some(tx) => {
                 tracing::debug!(cluster_id, "signalling kill to running game");
                 tx.send(()).is_ok()
@@ -134,7 +194,7 @@ impl GameProcessManager {
     }
 
     pub fn set_stage(&self, cluster_id: i64, stage: LaunchStage) {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if stage == LaunchStage::Exited {
             map.remove(&cluster_id);
             return;
@@ -149,33 +209,56 @@ impl GameProcessManager {
     }
 
     pub fn set_pid(&self, cluster_id: i64, pid: Option<u32>) {
-        if let Some(p) = self.inner.lock().unwrap().get_mut(&cluster_id) {
+        if let Some(p) = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&cluster_id)
+        {
             p.pid = pid;
         }
     }
 
     pub fn remove(&self, cluster_id: i64) {
-        self.inner.lock().unwrap().remove(&cluster_id);
-        self.kills.lock().unwrap().remove(&cluster_id);
-        self.dirs.lock().unwrap().remove(&cluster_id);
-        self.natives.lock().unwrap().remove(&cluster_id);
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.kills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.natives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
     }
 
     pub fn set_natives(&self, cluster_id: i64, dir: PathBuf) {
-        self.natives.lock().unwrap().insert(cluster_id, dir);
+        self.natives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, dir);
     }
 
     pub fn natives_in_use_by(&self, dir: &Path, exclude: Option<i64>) -> Option<i64> {
         self.natives
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, d)| Some(**id) != exclude && d.as_path() == dir)
             .map(|(id, _)| *id)
     }
 
     pub fn set_dir(&self, cluster_id: i64, dir: PathBuf) {
-        self.dirs.lock().unwrap().insert(cluster_id, dir);
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, dir);
     }
 
     /// Check and record under one lock so two launches racing on separate
@@ -184,12 +267,12 @@ impl GameProcessManager {
     /// time whoever it belongs to counting the cluster's own session too
     /// Returns the cluster already holding `dir`
     pub fn claim_dir(&self, cluster_id: i64, dir: &Path, exclusive: bool) -> Result<(), DirBusy> {
-        let mut dirs = self.dirs.lock().unwrap();
+        let mut dirs = self.dirs.lock().unwrap_or_else(PoisonError::into_inner);
 
         let syncing = self
             .syncs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, synced)| **id == cluster_id || synced.iter().any(|d| d == dir))
             .map(|(id, _)| *id);
@@ -215,8 +298,8 @@ impl GameProcessManager {
         source: &Path,
         dest: &Path,
     ) -> Result<SyncGuard<'_>, SyncBlock> {
-        let dirs = self.dirs.lock().unwrap();
-        let mut syncs = self.syncs.lock().unwrap();
+        let dirs = self.dirs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
 
         if self.is_active(cluster_id) {
             return Err(SyncBlock::Running);
@@ -242,25 +325,32 @@ impl GameProcessManager {
     }
 
     pub fn is_syncing(&self, cluster_id: i64) -> bool {
-        self.syncs.lock().unwrap().contains_key(&cluster_id)
+        self.syncs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&cluster_id)
     }
 
     pub fn is_dir_syncing(&self, dir: &Path) -> bool {
         self.syncs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .any(|synced| synced.iter().any(|d| d == dir))
     }
 
     pub fn any_syncing(&self) -> bool {
-        !self.syncs.lock().unwrap().is_empty()
+        !self
+            .syncs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     pub fn dir_in_use_by(&self, dir: &Path, exclude: Option<i64>) -> Option<i64> {
         self.dirs
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, d)| Some(**id) != exclude && d.as_path() == dir)
             .map(|(id, _)| *id)
@@ -269,7 +359,7 @@ impl GameProcessManager {
     pub fn pid(&self, cluster_id: i64) -> Option<u32> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&cluster_id)
             .and_then(|p| p.pid)
     }
@@ -277,30 +367,42 @@ impl GameProcessManager {
     pub fn is_running(&self, cluster_id: i64) -> bool {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&cluster_id)
             .is_some_and(|p| p.stage == LaunchStage::Running)
     }
 
     pub fn is_active(&self, cluster_id: i64) -> bool {
-        self.inner.lock().unwrap().contains_key(&cluster_id)
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&cluster_id)
     }
 
     pub fn stage(&self, cluster_id: i64) -> Option<LaunchStage> {
-        self.inner.lock().unwrap().get(&cluster_id).map(|p| p.stage)
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_id)
+            .map(|p| p.stage)
     }
 
     /// Every cluster the manager knows about not just the ones already running
     /// a launch still resolving its files is as much a reason to leave its
     /// natives alone as a live game
     pub fn active_ids(&self) -> Vec<i64> {
-        self.inner.lock().unwrap().keys().copied().collect()
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
     }
 
     pub fn running_ids(&self) -> Vec<i64> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, p)| p.stage == LaunchStage::Running)
             .map(|(id, _)| *id)

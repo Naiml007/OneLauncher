@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::Utc;
 use oneclient_db::dao::bundle as bundle_dao;
 use oneclient_db::dao::package_metadata as meta_dao;
-use oneclient_db::models::{BundleRow, NewBundle};
+use oneclient_db::models::{BundleRow, ClusterRow, NewBundle};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::bundles::error::BundleError;
@@ -16,6 +16,7 @@ use crate::bundles::polymrpack::{self, PolyMrpackMeta};
 use crate::bundles::types::{BundleArchive, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
+use crate::packages::store::{DownloadMeta, DownloadReason};
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_net::RequestError;
@@ -63,6 +64,7 @@ pub struct BundlesManager {
     pub(crate) archive_cache: RwLock<HashMap<PathBuf, crate::bundles::types::BundleManifest>>,
     catalog: RwLock<()>,
     catalog_revision: AtomicU64,
+    incomplete: AtomicBool,
     syncing: Arc<Mutex<()>>,
 }
 
@@ -82,7 +84,23 @@ impl BundlesManager {
             archive_cache: RwLock::new(HashMap::new()),
             catalog: RwLock::new(()),
             catalog_revision: AtomicU64::new(0),
+            incomplete: AtomicBool::new(false),
             syncing: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Bundle files are credited to the OneClient modpack on Modrinth
+    pub async fn download_meta(&self, cluster: &ClusterRow) -> DownloadMeta {
+        DownloadMeta {
+            reason: Some(DownloadReason::Modpack),
+            dependent_on: self
+                .manifest
+                .read()
+                .await
+                .modrinth_versions
+                .get(&cluster.mc_version)
+                .cloned(),
+            ..DownloadMeta::for_cluster(cluster)
         }
     }
 
@@ -92,25 +110,36 @@ impl BundlesManager {
 
     #[tracing::instrument(skip_all)]
     pub async fn sync(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<bool> {
+        let synced = self.sync_catalog(ctx).await;
+        self.incomplete.store(!matches!(synced, Ok(Some(_))), Ordering::Release);
+        Ok(synced?.unwrap_or(false))
+    }
+
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete.load(Ordering::Acquire)
+    }
+
+    async fn sync_catalog(self: &Arc<Self>, ctx: &ContentCtx) -> ContentResult<Option<bool>> {
         let syncing = Arc::clone(&self.syncing).lock_owned().await;
 
         let Some(fetched) = Self::fetch_manifest(ctx).await? else {
-            tracing::debug!(
-                "skipping bundle sync because no remote or cached manifest is available"
-            );
-            return Ok(false);
+            return Ok(incomplete("no remote or cached manifest is available"));
         };
         let FetchedManifest {
             manifest,
             changed: manifest_changed,
             etag,
+            stale,
         } = fetched;
         *self.manifest.write().await = manifest.clone();
         self.archive_cache.write().await.clear();
 
         if !manifest_changed {
+            if stale {
+                return Ok(incomplete("the manifest server is unreachable"));
+            }
             tracing::debug!("bundles manifest unchanged; skipping per-bundle remote checks");
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         let entries: Vec<RemoteBundleRef> = manifest
@@ -135,7 +164,7 @@ impl BundlesManager {
 
         if remote_paths.is_empty() {
             tracing::error!("bundle catalog listed no bundles; keeping the previous catalog");
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         let bundles_root = paths::bundles_dir()?;
@@ -159,11 +188,9 @@ impl BundlesManager {
         }
 
         if !staged_all {
-            tracing::warn!(
-                "bundle catalog incomplete; keeping the previous catalog and not caching \
-                 the manifest etag so the next sync retries"
-            );
-            return Ok(false);
+            return Ok(incomplete(
+                "some bundles failed to download; keeping the previous catalog",
+            ));
         }
 
         let bundles = Arc::clone(self);
@@ -177,19 +204,15 @@ impl BundlesManager {
             reason: format!("bundle catalog publish stopped: {err}"),
         })??;
 
-        if published_all {
-            if let Some(etag) = etag {
-                let manifest_path = paths::bundles_dir()?.join("metadata.json");
-                oneclient_net::commit_etag(&manifest_path, &etag).await;
-            }
-        } else {
-            tracing::warn!(
-                "bundle catalog partly published; not caching the manifest etag so the \
-                 next sync retries the missing bundles"
-            );
+        if !published_all {
+            return Ok(incomplete("some bundles failed to publish"));
+        }
+        if let Some(etag) = etag {
+            let manifest_path = paths::bundles_dir()?.join("metadata.json");
+            oneclient_net::commit_etag(&manifest_path, &etag).await;
         }
 
-        Ok(true)
+        Ok(Some(true))
     }
 
     pub async fn cache_archive_manifest(
@@ -212,6 +235,31 @@ impl BundlesManager {
         for bundle in self.list_for(ctx, mc_version, loader).await? {
             let manifest = self.manifest_for_archive(ctx, &bundle.path).await?;
             archives.push(BundleArchive { bundle, manifest });
+        }
+        Ok(archives)
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, ctx))]
+    pub async fn retired_archives_for(
+        &self,
+        ctx: &ContentCtx,
+        mc_version: &str,
+        loader: GameLoader,
+    ) -> ContentResult<Vec<BundleArchive>> {
+        let _catalog = self.catalog.read().await;
+        let rows =
+            bundle_dao::list_retired_for_version_loader(&ctx.db, mc_version, loader as i64).await?;
+        let mut archives = Vec::new();
+        for row in rows {
+            let bundle = Bundle::try_from_row(row)?;
+            match self.manifest_for_archive(ctx, &bundle.path).await {
+                Ok(manifest) => archives.push(BundleArchive { bundle, manifest }),
+                Err(err) => tracing::warn!(
+                    bundle = %bundle.name,
+                    error = %err,
+                    "cannot read a retired bundle; skipping it"
+                ),
+            }
         }
         Ok(archives)
     }
@@ -379,6 +427,7 @@ impl BundlesManager {
             manifest: fetched.json()?,
             changed: fetched.changed,
             etag: fetched.etag,
+            stale: fetched.stale,
         }))
     }
 }
@@ -387,6 +436,11 @@ impl Default for BundlesManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn incomplete(reason: &str) -> Option<bool> {
+    tracing::warn!("bundle catalog incomplete: {reason}");
+    None
 }
 
 fn remote_file_name(remote_path: &str) -> &str {
@@ -443,6 +497,7 @@ struct FetchedManifest {
     manifest: RemoteBundleManifest,
     changed: bool,
     etag: Option<String>,
+    stale: bool,
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -547,5 +602,23 @@ mod tests {
 
         drop(publishing);
         assert!(read.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bundle_downloads_credit_the_modpack_for_their_game_version() {
+        let bundles = BundlesManager::new();
+        *bundles.manifest.write().await =
+            serde_json::from_str(r#"{"versions":{},"modrinthVersions":{"1.21.11":"zSLSxmnP"}}"#)
+                .unwrap();
+        let cluster = |mc_version| {
+            crate::packages::store::tests::cluster(GameLoader::Fabric, mc_version)
+        };
+
+        let known = bundles.download_meta(&cluster("1.21.11")).await;
+        assert_eq!(known.reason, Some(DownloadReason::Modpack));
+        assert_eq!(known.dependent_on.as_deref(), Some("zSLSxmnP"));
+
+        let unknown = bundles.download_meta(&cluster("1.8.9")).await;
+        assert_eq!(unknown.dependent_on, None);
     }
 }
